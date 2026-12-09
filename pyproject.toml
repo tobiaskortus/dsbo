@@ -14,7 +14,7 @@ dependencies = [
     "dask-jobqueue==0.9.0",
     "dsbo_heterogeneous @ git+https://github.com/tobiaskortus/dsbo_heterogeneous.git@main",
     "diffusers==0.38.0",
-    "filelock==4.2.8",
+    "filelock==4.3.0",
     "graphviz==0.21",
     "h5py==3.16.0",
     "ipython==8.39.0",
