@@ -205,7 +205,7 @@ During a training session, the real module and its upstream modules run on the s
 
     Workflows with module surrogates currently support single-candidate evaluation only. Passing more than one candidate to `run_batch()` raises a `NotImplementedError`.
 
-Custom module surrogates extend `ModuleSurrogate` with a `train` (or `pretrain`/`finetune`) lifecycle task that fits a model to the contract's files, and a `__call__` method that writes the prediction into the contract's data file via `contract.write_output(design, output_tensor)`.
+Custom module surrogates extend `ModuleSurrogate` with a `train` (or `pretrain`/`finetune`) lifecycle task that fits a model to the contract's files. In `__call__`, call `contract.sample_conditioning(design)` once to get unnormalized conditioning rows. After generating predictions from those rows, pass the original rows to `contract.write_output(output_tensor, conditioning)` alongside the predictions. The writer requires both tensors and does not compute conditioning.
 
 ## Pre-Built Surrogates
 
@@ -216,7 +216,7 @@ dsbo ships diffusion-based surrogates with built-in model architectures and trai
 | `DefaultWorkflowSurrogate` | Workflow surrogate | Constructor arguments (architecture, epochs, batch size, sampling steps, ...) |
 | `DiffusersModuleSurrogate` | Module surrogate | The module's `surrogate_contract` |
 
-Both learn a conditional generative model over the outputs and produce *sampled* predictions rather than point estimates. Workflow surrogates expose `sample_count` to control the number of samples per prediction; the shipped module surrogate generates one prediction per row of the conditioning tensor returned by `output_conditional_fn`.
+Both learn a conditional generative model over the outputs and produce *sampled* predictions rather than point estimates. Workflow surrogates expose `sample_count` to control the number of samples per prediction; the shipped module surrogate generates one prediction per row returned by `contract.sample_conditioning(design)`.
 
 ```python
 from dsbo.surrogates.workflow_surrogate import DefaultWorkflowSurrogate

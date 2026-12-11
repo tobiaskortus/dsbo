@@ -64,14 +64,18 @@ class ModuleSurrogateContract:
         )
         return DataLoader(dataset, batch_size=batch_size)
 
-    def write_output(self, design: dict, output_tensor: torch.Tensor):
+    def sample_conditioning(self, design: dict) -> torch.Tensor:
+        conditioning = (
+            self.output_conditional_fn(design)
+            if self.output_conditional_fn is not None
+            else torch.tensor(list(design.values()), dtype=torch.float32)
+        )
+        return conditioning.unsqueeze(0) if conditioning.ndim == 1 else conditioning
+
+    def write_output(self, output_tensor: torch.Tensor, conditioning: torch.Tensor) -> None:
         Storage: type[AutogradFileInterface] = get_active_file_backend()
         Storage.write(self.data_file(), output_tensor)
-
-        cond = self.output_conditional_fn(design) \
-            if self.output_conditional_fn is not None \
-            else torch.tensor(list(design.values()), dtype=torch.float32)
-        Storage.write(self.conditional_file(), cond)
+        Storage.write(self.conditional_file(), conditioning)
 
     def __repr__(self) -> str:
         return (
@@ -149,13 +153,9 @@ class DiffusersModuleSurrogate(ModuleSurrogate):
         self.get_runtime_model()
         if self._diffusion_model is None:
             raise RuntimeError("Surrogate not trained.")
-        cond = self.contract.output_conditional_fn(design) \
-            if self.contract.output_conditional_fn is not None \
-            else torch.tensor(list(design.values()), dtype=torch.float32)
-        if cond.ndim == 1:
-            cond = cond.unsqueeze(0)
-
-        cond = (cond - self._diffusion_model.C_mean) / self._diffusion_model.C_std
+        
+        conditioning = self.contract.sample_conditioning(design)
+        cond = (conditioning - self._diffusion_model.C_mean) / self._diffusion_model.C_std
 
         self._diffusion_model.eval()
         self._sample_scheduler.set_timesteps(self._num_infer_timesteps)
@@ -176,7 +176,7 @@ class DiffusersModuleSurrogate(ModuleSurrogate):
             x = x.view(B, *self.contract.output_dim)
 
         x = x * self._diffusion_model.X_std + self._diffusion_model.X_mean
-        self.contract.write_output(design, x)
+        self.contract.write_output(x, conditioning)
         return {}
 
 
