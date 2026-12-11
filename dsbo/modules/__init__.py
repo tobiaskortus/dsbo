@@ -19,6 +19,7 @@ from dsbo.utils.io import (
     AbstractFilePath,
     Input,
     Output,
+    ScopedFile,
     Workdir,
     get_workdir,
     with_remote_workdir,
@@ -59,6 +60,7 @@ class Module(ModuleDslMixin, ABC):
         self._registered_files: dict[str, AbstractFilePath] = {}
         self._registered_inputs: list[AbstractFilePath] = []
         self._registered_outputs: list[AbstractFilePath] = []
+        self._scoped_files: list[ScopedFile] = []
 
         self._alias: str | None = None
         self._seed: int | None = None
@@ -96,6 +98,22 @@ class Module(ModuleDslMixin, ABC):
                 self._registered_inputs += [value.path]
             else:
                 self._registered_outputs += [value.path]
+        elif isinstance(value, ScopedFile):
+            self._registered_files[name] = value.path
+            self._scoped_files.append(value)
+
+    @property
+    def operation_key(self) -> str:
+        """Operation a node exposes to the planner; defaults to ``__call__``."""
+        return "__call__"
+
+    def _paths_for(self, operation_key: str, role: str) -> list[AbstractFilePath]:
+        registered = self._registered_inputs if role == "read" else self._registered_outputs
+        return [
+            *registered,
+            *(file.path for file in self._scoped_files
+            if file.role_for(operation_key) == role),
+        ]
 
 
     def __repr__(self):
@@ -163,11 +181,11 @@ class Module(ModuleDslMixin, ABC):
 
     @property
     def registered_inputs(self) -> list[AbstractFilePath]:
-        return list(self._registered_inputs)
+        return self._paths_for(self.operation_key, "read")
 
     @property
     def registered_outputs(self) -> list[AbstractFilePath]:
-        return list(self._registered_outputs)
+        return self._paths_for(self.operation_key, "write")
 
 
 def _restore_dynamic_submodule(parent, method_name, bindings, index, resources):
@@ -284,12 +302,16 @@ def dynamic_submodule(wrapped_fn):
                     return f"{type(self._parent).__name__}.{self._func.__name__}{suffix}"
 
                 @property
+                def operation_key(self) -> str:
+                    return self._func.__name__
+
+                @property
                 def registered_inputs(self) -> list[AbstractFilePath]:
-                    return self._parent.registered_inputs
+                    return self._parent._paths_for(self.operation_key, "read")
 
                 @property
                 def registered_outputs(self) -> list[AbstractFilePath]:
-                    return self._parent.registered_outputs
+                    return self._parent._paths_for(self.operation_key, "write")
 
                 @property
                 def registered_files(self) -> dict[str, AbstractFilePath]:

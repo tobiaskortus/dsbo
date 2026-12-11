@@ -7,10 +7,17 @@ import contextvars
 from enum import Enum
 from pathlib import Path
 from dataclasses import dataclass
+from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Callable, Generator, List, Mapping, Optional, Set, Union
+from typing import Any, Callable, Generator, List, Mapping, Optional, Set, TYPE_CHECKING, Union, TypeAlias
 
 from dsbo.utils.io.reduce import ResolvableSource, resolve_value
+
+if TYPE_CHECKING:
+    from dsbo.modules import Module
+
+    Operation: TypeAlias = Module | Callable[..., Any]
+    Operations: TypeAlias = Operation | Iterable[Operation] | None
 
 
 def _is_dry_run():
@@ -456,3 +463,69 @@ class Input(PathAnnotation):
 class Output(PathAnnotation):
     def gradient(self) -> str:
         return self.path.gradient()
+
+
+def _as_operations(value: Operations) -> tuple[Operation, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
+        return tuple(value)
+    return (value,)
+
+
+def _operation_key(operation: Operation) -> str:
+    key = getattr(operation, "operation_key", None)
+    if isinstance(key, str):
+        return key
+
+    func = getattr(operation, "__func__", operation)
+    name = getattr(func, "__name__", None)
+    if not isinstance(name, str):
+        raise TypeError(
+            "ScopedFile roles must be bound to module operations (methods or "
+            f"dynamic submodules); got {operation!r}."
+        )
+    return name
+
+
+class ScopedFile:
+    """A logical file whose I/O role depends on the operation using it."""
+    def __init__(
+        self,
+        path: AbstractFilePath | PathAnnotation,
+        read_by: Operations = None,
+        written_by: Operations = None,
+    ) -> None:
+        if isinstance(path, PathAnnotation):
+            path = path.path
+
+        self.path: AbstractFilePath = path
+        self._roles: dict[str, str] = {}
+
+        for operation in _as_operations(read_by):
+            self._assign_role(operation, "read")
+        for operation in _as_operations(written_by):
+            self._assign_role(operation, "write")
+
+    def _assign_role(self, operation: Operation, role: str) -> None:
+        key = _operation_key(operation)
+        existing = self._roles.get(key)
+        if existing is not None and existing != role:
+            raise ValueError(
+                f"ScopedFile {self.path!r} cannot be both read and written "
+                f"by operation {key!r}."
+            )
+        self._roles[key] = role
+
+    def role_for(self, operation_key: str) -> Optional[str]:
+        return self._roles.get(operation_key)
+
+    def __call__(self) -> Optional[str]:
+        return self.path()
+
+    def gradient(self) -> str:
+        return self.path.gradient()
+
+    def __repr__(self) -> str:
+        roles = ", ".join(f"{key}={role}" for key, role in self._roles.items())
+        return f"ScopedFile({self.path!r}, {roles})"

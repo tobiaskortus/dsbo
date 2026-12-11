@@ -9,7 +9,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from diffusers.schedulers import DDPMScheduler, DDIMScheduler
 
-from dsbo.utils.io import Input, LazyShape
+from dsbo.utils.io import LazyShape, ScopedFile
 from dsbo.autograd import train_op
 from dsbo.config import get_active_file_backend
 from dsbo.modules import dynamic_submodule
@@ -30,6 +30,12 @@ class ModuleSurrogateContract:
         data_file: AbstractFilePath | PathAnnotation | None = None,
         conditional_file: AbstractFilePath | PathAnnotation | None = None,
     ):
+        if data_file is None or conditional_file is None:
+            raise ValueError(
+                "A module surrogate contract requires "
+                "both data_file and conditional_file."
+            )
+
         self.output_dim = output_dim
         self.output_samples = output_samples
         self.conditional_dim = conditional_dim
@@ -43,11 +49,6 @@ class ModuleSurrogateContract:
 
     def to_data_loader(self, batch_size: int = 256) -> DataLoader:
         Storage: type[AutogradFileInterface] = get_active_file_backend()
-        if self.data_file is None or self.conditional_file is None:
-            raise RuntimeError(
-                "A module surrogate contract requires data and conditional files "
-                "to create a data loader."
-            )
         data_file = self._abstract_path(self.data_file)
         conditional_file = self._abstract_path(self.conditional_file)
 
@@ -65,14 +66,12 @@ class ModuleSurrogateContract:
 
     def write_output(self, design: dict, output_tensor: torch.Tensor):
         Storage: type[AutogradFileInterface] = get_active_file_backend()
-        primal = output_tensor.detach().cpu().numpy()
-        if self.data_file is not None:
-            Storage.write_primal(self.data_file(), primal)
-        if self.conditional_file is not None:
-            cond = self.output_conditional_fn(design) \
-                if self.output_conditional_fn is not None \
-                else torch.tensor(list(design.values()), dtype=torch.float32)
-            Storage.write_primal(self.conditional_file(), cond.detach().cpu().numpy())
+        Storage.write(self.data_file(), output_tensor)
+
+        cond = self.output_conditional_fn(design) \
+            if self.output_conditional_fn is not None \
+            else torch.tensor(list(design.values()), dtype=torch.float32)
+        Storage.write(self.conditional_file(), cond)
 
     def __repr__(self) -> str:
         return (
@@ -108,11 +107,17 @@ class ModuleSurrogate(SurrogateBase):
             raise ValueError("output_samples > 0 is required.")
         self.contract = contract
 
-        #Automatically register the required input files for the module‚
-        for attr in ("data_file", "conditional_file"):
-            path = getattr(contract, attr)
-            if path is not None:
-                setattr(self, attr, Input(ModuleSurrogateContract._abstract_path(path)))
+        read_by = tuple(self._lifecycle_tasks.values())
+        self.data_file = ScopedFile(
+            ModuleSurrogateContract._abstract_path(contract.data_file),
+            read_by=read_by,
+            written_by=self.__call__,
+        )
+        self.conditional_file = ScopedFile(
+            ModuleSurrogateContract._abstract_path(contract.conditional_file),
+            read_by=read_by,
+            written_by=self.__call__,
+        )
 
 class DiffusersModuleSurrogate(ModuleSurrogate):
     def __init__(self, strategy: SurrogateStrategy):
