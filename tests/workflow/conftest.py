@@ -44,7 +44,8 @@ class MockDaskWorker(DaskWorkerBase):
         return tid, delayed
 
     def schedule_backward(self, module, candidate, grad_output=None,
-                          dependencies=(), priority=None):
+                          dependencies=(), priority=None, file_overlays=None,
+                          gradient_overlays=None, pass_id=None, task_id=None):
         tid = UUID(int=self.task_counter, version=4)
         self.task_counter += 1
         delayed = MagicMock()
@@ -58,10 +59,12 @@ class MockDaskWorker(DaskWorkerBase):
     def gather(self, futures, catch=()):
         if self._gather_results is not None:
             return self._gather_results
-        # Default: return a dict with "out" for each scheduled task
+        # Default: return a unique result key per scheduled task
         if self._gather_forward_results:
-            return [(tid, {"out": torch.tensor(10.0)})
-                    for tid, _, _, _ in self.scheduled]
+            return [
+                (tid, {f"out_{n}": torch.tensor(10.0)})
+                for n, (tid, _, _, _) in enumerate(self.scheduled)
+            ]
         else:
             return [(tid, torch.tensor([10.0]))
                     for tid, _, _, _ in self.backward_scheduled]
@@ -87,6 +90,9 @@ class LocalDaskWorker(DaskWorkerBase):
         self.cluster = LocalCluster(cores=1, memory="2GB")
         self.cluster.scale(2)
         super().__init__(self.cluster)
+
+    def _task_resources(self, module):
+        return {}
 
 class SimpleModule(Module):
     def __init__(self):
@@ -202,8 +208,14 @@ def single_module_workflow():
 
 @pytest.fixture
 def chain_workflow():
+    class ChainedModule(Module):
+        def __init__(self):
+            super().__init__()
+        def __call__(self, design, **kwargs):
+            return {"out_2": design["x"] * 2.0}
+
     m1 = SimpleModule()
-    m2 = SimpleModule()
+    m2 = ChainedModule()
     return Workflow(m1 >> m2)
 
 @pytest.fixture

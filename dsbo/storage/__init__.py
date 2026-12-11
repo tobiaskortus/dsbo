@@ -18,7 +18,7 @@ from dsbo.storage.artifact import Artifact, ArtifactRef
 
 if TYPE_CHECKING:
     from dsbo.utils.plugins import TaskStreamPlugin
-    from dsbo.storage.models import Batch, Execution, JobStatus, JobTrace, Workflow, Trial
+    from dsbo.storage.models import Batch, Execution, Intermediate, JobStatus, JobTrace, Workflow, Trial
 
 
 class TransitionWriter(ABC):
@@ -90,7 +90,13 @@ class WorkflowStorageBase(ABC):
         pass
         
     @abstractmethod
-    def add_runs(self, wf: Workflow, exec_ids: list[str], batch_id: str) -> "Batch":
+    def add_runs(
+        self,
+        wf: Workflow,
+        exec_ids: list[str],
+        batch_id: str,
+        num_jobs: int | None = None,
+    ) -> "Batch":
         pass
 
     @abstractmethod
@@ -137,15 +143,23 @@ class IntermediatesStorageBase(ABC):
         pass
 
     @abstractmethod
-    def add_scalar(self, tag: str, step: int, value: float) -> None:
+    def add_scalar(self, tag: str, step: int, value: float, run_id: int | None = None) -> None:
         pass
 
     @abstractmethod
-    def get_scalars(self, tag: str | None = None) -> list[float] | dict[str, list[float]]:
+    def get_scalars(self, tag: str | None = None, run_id: int | None = None) -> list[float] | dict[str, list[float]]:
+        pass
+
+    @abstractmethod
+    def get_run_ids(self, tag: str | None = None) -> list[int]:
         pass
 
     @abstractmethod
     def get_tags(self) -> list[str]:
+        pass
+
+    @abstractmethod
+    def get_scalar_records(self) -> list[Intermediate]:
         pass
 
 
@@ -200,6 +214,10 @@ class StudyStorageBase:
         self._workflow_storage: Optional[WorkflowStorageBase] = None
         self._artifact_storage: Optional[ArtifactStorageBase] = None
         self._intermediates_storage: Optional[IntermediatesStorageBase] = None
+
+    @property
+    def created_at(self) -> float | None:
+        raise NotImplementedError
 
     @property
     def workflow(self) -> WorkflowStorageBase:

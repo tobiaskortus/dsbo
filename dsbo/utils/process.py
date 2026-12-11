@@ -1,7 +1,35 @@
+from __future__ import annotations
+
+import os
 import shutil
 import subprocess
 from threading import Thread
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
+
+if TYPE_CHECKING:
+    from dsbo.worker.spec import WorkerSpec
+
+
+def available_cores(resources: WorkerSpec | None = None) -> int:
+    """Return the number of CPUs available to the current process.
+
+    Use the configured Dask cores per worker process when resources are supplied.
+    Otherwise use local process CPU availability, falling back to the total
+    number of CPUs on the machine.
+    """
+    if resources is not None:
+        return max(1, resources.cores // resources.processes)
+
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if process_cpu_count is not None:
+        count = process_cpu_count()
+        if count:
+            return count
+
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return max(1, os.cpu_count() or 1)
 
 
 def which_python():

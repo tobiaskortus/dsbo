@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 
 import torch
 import networkx as nx
@@ -17,11 +18,13 @@ from dsbo.utils.random import get_random_engine
 from dsbo.storage import get_current_storage
 from dsbo.modules.fused import (
     file_overlays,
+    gradient_overlays,
     is_batch_fused,
     create_candidate_symlinks,
 )
 
 if TYPE_CHECKING:
+    from dsbo.worker.dask import DaskWorkerBase
     from dsbo.workflow import Workflow, ResultsBatch
     from dsbo.parameters import ParameterSpace
 
@@ -40,6 +43,14 @@ def candidate_subdirs(count: int):
     return tuple(f"batch_{index}" if count > 1 else None for index in range(count))
 
 
+def plan_backward_tasks(G, tasks_rev, index, subdirs, pass_id):
+    task_indices = {task: None if is_batch_fused(task) else index for task in tasks_rev}
+    task_ids = {(task, task_indices[task]): uuid.uuid4() for task in tasks_rev}
+    forward = {task: file_overlays(G, task, task_indices[task], subdirs, pass_id) for task in tasks_rev}
+    gradient = {task: gradient_overlays(G, task, task_indices[task], subdirs, pass_id, task_ids, forward) for task in tasks_rev}
+    return task_indices, task_ids, forward, gradient
+
+
 def num_tasks_for_batch(workflow: Workflow, num_candidates: int) -> int:
     count = 0
     for group in get_dependent_task_groups(workflow.task_graph):
@@ -48,7 +59,7 @@ def num_tasks_for_batch(workflow: Workflow, num_candidates: int) -> int:
     return count
 
 
-def _update_task_stream_plugin(name, writer, task_map, name_map, tag, dask_scheduler=None):
+def update_task_stream_plugin(name, writer, task_map, name_map, tag, dask_scheduler=None):
     plugin = dask_scheduler.plugins.get(name)
     if plugin is None:
         return False
@@ -56,17 +67,42 @@ def _update_task_stream_plugin(name, writer, task_map, name_map, tag, dask_sched
     return True
 
 
-def register_task_stream(worker, graph, exec_ids, batch_path, task_map, name_map, name, tag=""):
+def register_task_stream(
+    worker: DaskWorkerBase,
+    graph: nx.DiGraph,
+    exec_ids: list[str],
+    batch_path: str,
+    task_map: dict[str, str | tuple[str, ...]],
+    name_map: dict[str, str],
+    name: str,
+    tag: str = "",
+    num_jobs: int | None = None,
+) -> None:
     storage = get_current_storage()
     if storage is None:
         return
     workflow_record = storage.workflow.add_workflow(graph)
-    storage.workflow.add_runs(workflow_record, exec_ids, batch_path)
+    storage.workflow.add_runs(workflow_record, exec_ids, batch_path, num_jobs=num_jobs)
     writer = storage.workflow._make_transition_writer()
-    if worker.client.run_on_scheduler(_update_task_stream_plugin, name, writer, task_map, name_map, tag):
+    if worker.client.run_on_scheduler(update_task_stream_plugin, name, writer, task_map, name_map, tag):
         return
     plugin = storage.workflow.create_task_stream_plugin(task_map, name_map=name_map, tag=tag)
     worker.client.register_plugin(plugin, name=name)
+
+
+def merged_results(per_task_results: List[dict | None]) -> dict:
+    merged = {}
+    for result in per_task_results:
+        if not result:
+            continue
+        collisions = merged.keys() & result.keys()
+        if collisions:
+            raise ValueError(
+                f"Multiple modules return the same result keys: {sorted(collisions)}. "
+                "Result keys must be unique per workflow."
+            )
+        merged.update(result)
+    return merged
 
 
 def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[type[Exception], ...] = ()) -> List[dict]:
@@ -80,6 +116,7 @@ def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[
         count = len(candidates)
         task_graph = workflow.task_graph
         subdirs = candidate_subdirs(count)
+        generation = uuid.uuid4().hex
 
         task_groups = list(get_dependent_task_groups(task_graph))
         progress = tqdm(total=num_tasks_for_batch(workflow, count), desc=f"Running workflow [{workflow.graph_context.mode.value}]", unit="tasks")
@@ -100,7 +137,7 @@ def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[
                     task_kwargs = dict(
                         design=candidates[0 if index is None else index].values,
                         subdir="batch_reduce" if index is None else subdirs[index],
-                        file_overlays=file_overlays(task_graph, task, index, subdirs),
+                        file_overlays=file_overlays(task_graph, task, index, subdirs, generation),
                         is_forward_ad=fw._current_level > -1,
                         is_grad_enabled=torch.is_grad_enabled(),
                         unpack_design=True,
@@ -122,8 +159,7 @@ def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[
                 progress.update()
             progress.close()
 
-            return [dict(chain.from_iterable(r.items() for r in results if r))
-                    for results in batch_results]
+            return [merged_results(r for r in results if r) for results in batch_results]
 
         #Create exec_ids for task stream plugin
         batch_path = Workdir.get_current_dir()
@@ -144,7 +180,7 @@ def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[
                     deps.append(delayed_map[(p, index)])
 
             subdir = "batch_reduce" if index is None else subdirs[index]
-            overlays = file_overlays(task_graph, task, index, subdirs)
+            overlays = file_overlays(task_graph, task, index, subdirs, generation)
 
             with Workdir.create_subdir(subdir) if subdir else nullcontext():
                 task_id, delayed = worker.schedule(
@@ -171,7 +207,8 @@ def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[
 
         register_task_stream(worker, task_graph, exec_ids, batch_path, 
                              task_map, name_map, "dsbo_task_stream", 
-                             tag=workflow.graph_context.mode.value)
+                             tag=workflow.graph_context.mode.value,
+                             num_jobs=len(batch_task_ids[0]))
 
         futures = worker.compute([d for *_, d in scheduled_tasks])
 
@@ -187,8 +224,7 @@ def run_batch(workflow: Workflow, candidates: Sequence[Candidate], catch: tuple[
             if is_batch_fused(task):
                 create_candidate_symlinks(task, subdirs)
 
-        return [dict(chain.from_iterable(lookup.get(tid, {}).items() for tid in tids))
-                for tids in batch_task_ids]
+        return [merged_results(lookup.get(tid) for tid in tids) for tids in batch_task_ids]
 
 
 def run_batch_reverse_autograd(
@@ -198,31 +234,36 @@ def run_batch_reverse_autograd(
     catch: tuple[type[Exception], ...] = (),
 ) -> List[torch.Tensor]:
     from dsbo.worker.dask import WorkerContext
-    from dsbo.config import get_active_file_backend
 
     worker = WorkerContext.get_current_worker()
 
     G = workflow.task_graph
-    tasks_rev = list(reversed(list(nx.topological_sort(G))))
+    tasks_rev = [task for task in reversed(list(nx.topological_sort(G))) if not task._no_grad_op]
     progress = tqdm(total=len(candidates) * len(tasks_rev), desc=f"Running workflow (reverse) [{workflow.graph_context.mode.value}]", unit="tasks")
 
     if worker is None:
+        subdirs = candidate_subdirs(len(candidates))
         gradients = []
-        for candidate, candidate_grad_output in zip(candidates, grad_outputs):
+        for i, (candidate, candidate_grad_output) in enumerate(zip(candidates, grad_outputs)):
             try:
                 grad_candidate = candidate.detach().requires_grad_()
+                pass_id = uuid.uuid4()
+                task_indices, task_ids, forward_overlays, gradient_overlays = plan_backward_tasks(
+                    G, tasks_rev, i, subdirs, pass_id
+                )
                 with torch.enable_grad():
-                    get_active_file_backend().reset_gradient_state()
-                    for task in tasks_rev:
-                        is_sink = len(list(G.successors(task))) == 0
-                        if task._no_grad_op:
-                            continue
-
+                    for depth, task in enumerate(tasks_rev):
                         design_tensor = grad_candidate.tensor if getattr(task, "requires_design_tensor", False) else None
+                        index = task_indices[task]
                         task.run_backward(
                             grad_candidate.values,
-                            candidate_grad_output if is_sink else None,
+                            candidate_grad_output,
                             design_tensor=design_tensor,
+                            subdir="batch_reduce" if index is None else subdirs[index],
+                            file_overlays=forward_overlays[task],
+                            gradient_overlays=gradient_overlays[task],
+                            pass_id=pass_id,
+                            gradient_writer_id=task_ids[(task, index)].hex,
                         )
                         progress.update()
                 gradients.append(
@@ -241,10 +282,15 @@ def run_batch_reverse_autograd(
         name_map: dict[str, str] = {}
         exec_ids = []
         batch_path = getattr(get_workdir(), "workdir_root", None)
+        subdirs = candidate_subdirs(len(candidates))
 
         for i, candidate in enumerate(candidates):
             candidate_grad_output = grad_outputs[i]
-            with Workdir.create_subdir(f"batch_{i}") if len(candidates) > 1 else nullcontext():
+            pass_id = uuid.uuid4()
+            backward_plan = plan_backward_tasks(G, tasks_rev, i, subdirs, pass_id)
+            task_indices, task_id_map, file_overlays, gradient_overlays = backward_plan
+            
+            with Workdir.create_subdir(subdirs[i]) if subdirs[i] else nullcontext():
                 delayed_map = {}
                 task_ids = []
                 wdir = getattr(get_workdir(), "workdir_root", None)
@@ -254,17 +300,16 @@ def run_batch_reverse_autograd(
                 exec_ids.append(exec_id)
 
                 for depth, task in enumerate(tasks_rev):
-                    if task._no_grad_op:
-                        continue
-
                     forward_succs = list(G.successors(task))
-                    is_sink = len(forward_succs) == 0
                     dependencies = [delayed_map[s] for s in forward_succs if s in delayed_map]
-                    task_grad_output = candidate_grad_output if is_sink else None
-
+                    index = task_indices[task]
                     task_id, delayed_obj = worker.schedule_backward(
-                        task, candidate, grad_output=task_grad_output,
+                        task, candidate, grad_output=candidate_grad_output,
                         dependencies=dependencies, priority=depth,
+                        file_overlays=file_overlays[task],
+                        gradient_overlays=gradient_overlays[task],
+                        pass_id=pass_id,
+                        task_id=task_id_map[(task, index)],
                     )
                     delayed_map[task] = delayed_obj
                     task_ids.append(task_id)
@@ -277,6 +322,7 @@ def run_batch_reverse_autograd(
             worker, G, exec_ids, batch_path,
             task_map, name_map, "dsbo_task_stream_bwd",
             tag=workflow.graph_context.mode.value,
+            num_jobs=len(tasks_rev),
         )
 
         futures_computed = worker.compute(batch_delays)
@@ -371,7 +417,7 @@ class RunBatchAutogradFn(torch.autograd.Function):
         )
 
         with ctx.workflow.graph_context.use(ctx.graph_state):
-            gradients = run_batch_reverse_autograd(ctx.workflow, candidates, grad_outputs, catch=(RuntimeError,))
+            gradients = run_batch_reverse_autograd(ctx.workflow, candidates, grad_outputs)
         return None, torch.stack(gradients, dim=0), None, None
 
 
