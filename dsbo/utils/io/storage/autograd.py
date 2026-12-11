@@ -20,9 +20,11 @@ def link_or_copy(source: str, destination: str) -> None:
         shutil.copyfile(source, destination)
 
 
-def get_primal_tangent(input: torch.Tensor | tuple[np.ndarray | torch.Tensor, ...]) -> tuple[np.ndarray, np.ndarray | None]:
+def get_primal_tangent(input: torch.Tensor | np.ndarray | tuple[np.ndarray | torch.Tensor, ...]) -> tuple[np.ndarray, np.ndarray | None]:
     if isinstance(input, tuple):
         return input
+    if isinstance(input, np.ndarray):
+        return input, None
 
     primal = fw.unpack_dual(input).primal.detach().cpu().numpy()
 
@@ -117,7 +119,7 @@ class AutogradFileInterface:
     def write(
         cls,
         fpath: str,
-        input: torch.Tensor | tuple[np.ndarray | torch.Tensor, ...],
+        input: torch.Tensor | np.ndarray | tuple[np.ndarray | torch.Tensor, ...],
         columns: list[str] | None = None,
     ):
         primal, tangent = get_primal_tangent(input)

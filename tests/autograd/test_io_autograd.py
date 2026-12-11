@@ -52,6 +52,17 @@ def test_file_backend_forward_ad_tangent(file_backend):
             torch.testing.assert_close(tangent, torch.tensor([3.0, 0.0]))
 
 
+def test_file_backend_write_accepts_numpy(file_backend):
+    backend, extension = file_backend
+    with TemporaryDirectory() as tempdir:
+        file_path = os.path.join(tempdir, f"x{extension}")
+        values = np.arange(6, dtype=np.float32).reshape(3, 2)
+
+        backend.write(file_path, values)
+
+        torch.testing.assert_close(backend.open(file_path, "cpu"), torch.from_numpy(values))
+
+
 def test_file_backend_backward_gradient(file_backend):
     backend, extension = file_backend
     backend.reset_gradient_state()
