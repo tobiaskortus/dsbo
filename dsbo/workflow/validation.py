@@ -23,6 +23,26 @@ def assert_leaf_surrogates(workflow: Workflow) -> None:
                 raise ValueError("Module surrogates must be leaf nodes in the task graph.")
 
 
+def assert_unique_surrogate_artifacts(workflow: Workflow) -> None:
+    from dsbo.modules import TrainableModule
+
+    by_name: dict[str, tuple[object, object]] = {}
+    for module in workflow.task_graph.nodes:
+        surrogate = getattr(module, "surrogate", None)
+        if not isinstance(surrogate, TrainableModule):
+            continue
+
+        name = surrogate.artifact_name
+        existing = by_name.get(name)
+        if existing is not None and existing[1] is not surrogate:
+            raise ValueError(
+                f"Modules '{existing[0].name}' and '{module.name}' share the "
+                f"surrogate artifact name '{name}'. Set distinct aliases "
+                "with set_alias() to disambiguate them."
+            )
+        by_name[name] = (module, surrogate)
+
+
 def validate_workflow_dependencies(workflow: Workflow, on_error: str = "warn"):
     #TODO: change default on_error from "warn" to "raise" once the implementation is stable
     assert on_error in ["raise", "warn", "ignore"]

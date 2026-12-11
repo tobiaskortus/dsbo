@@ -126,10 +126,11 @@ class Module(ModuleDslMixin, ABC):
     def patch(self, surrogate: ModuleSurrogate):
         surrogate.register_contract(self.surrogate_contract)
         self.surrogate = surrogate
+        surrogate._patched_module_name = self._alias or type(self).__name__
         surrogate.model_file_path = Output(
             Workdir.register_file(
                 DefaultPaths.SURROGATE,
-                f"{surrogate._artifact_name}_{self.name}.pt",
+                f"{surrogate.artifact_name}.pt",
             )
         )
         return self
@@ -346,10 +347,12 @@ class ModelLifecycleStage(Enum):
 
 
 class TrainableModule(Module):
+    _patched_module_name: str | None = None
+
     def __init__(self, model_dir: str = "models"):
         super().__init__()
         self.model_file_path = Output(
-            Workdir.register_file(model_dir, f"{self._artifact_name}.pt")
+            Workdir.register_file(model_dir, f"{self.artifact_name}.pt")
         )
         self._lifecycle_tasks: dict[ModelLifecycleStage, Module] = {}
         self._task_stages: dict[Module, ModelLifecycleStage] = {}
@@ -405,7 +408,7 @@ class TrainableModule(Module):
         from dsbo.storage import get_current_storage
 
         storage = get_current_storage()
-        artifact = storage.artifacts.create_artifact(self._artifact_name, "model")
+        artifact = storage.artifacts.create_artifact(self.artifact_name, "model")
         artifact.add_file(model_file, name="model.pt")
         return storage.artifacts.save_artifact(artifact, stage=stage).ref
 
@@ -423,7 +426,7 @@ class TrainableModule(Module):
         from dsbo.storage.artifact import ArtifactRef
 
         storage = get_current_storage()
-        name = self._artifact_name
+        name = self.artifact_name
         for stage in (ModelLifecycleStage.FINETUNE, ModelLifecycleStage.PRETRAIN, ModelLifecycleStage.TRAIN):
             artifact_stage = stage.artifact_stage
             version = storage.artifacts.latest_version(name, stage=artifact_stage)
@@ -444,7 +447,7 @@ class TrainableModule(Module):
         if not (storage := get_current_storage()):
             return False
         return any(
-            storage.artifacts.latest_version(self._artifact_name, stage=stage.artifact_stage) is not None
+            storage.artifacts.latest_version(self.artifact_name, stage=stage.artifact_stage) is not None
             for stage in stages
         )
 
@@ -477,8 +480,11 @@ class TrainableModule(Module):
         return self._has_artifact_for(ModelLifecycleStage.FINETUNE)
 
     @property
-    def _artifact_name(self) -> str:
-        return type(self).__name__.lower()
+    def artifact_name(self) -> str:
+        name = type(self).__name__
+        if self._patched_module_name is not None:
+            name = f"{name}_{self._patched_module_name}"
+        return name.lower()
 
 
 from dsbo.modules.dsl import with_no_grad

@@ -22,6 +22,7 @@ from dsbo.workflow.graph_utils import (
     assert_no_self_loops,
     assert_no_duplicate_nodes,
 )
+from dsbo.workflow.validation import assert_unique_surrogate_artifacts
 
 if TYPE_CHECKING:
     from dsbo.worker.spec import WorkerSpec
@@ -104,6 +105,7 @@ class Workflow:
 
         assert_no_self_loops(self.task_graph)
         assert_no_duplicate_nodes(self.task_graph)
+        assert_unique_surrogate_artifacts(self)
 
     def patch(self, surrogate: WorkflowSurrogate):
         self.surrogate_execution.set_workflow_surrogate(surrogate)

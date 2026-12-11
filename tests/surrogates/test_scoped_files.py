@@ -9,39 +9,11 @@ import pytest
 
 from dsbo.modules import Module, dynamic_submodule
 from dsbo.modules.fused import resolve_input_overlay_paths
-from dsbo.parameters import ParameterSpace, Continuous, Candidate
-from dsbo.surrogates import SurrogateStrategy
 from dsbo.surrogates.graph_transformations import build_module_surrogate_eval_graph
-from dsbo.surrogates.module_surrogate import (
-    ModuleSurrogate,
-    ModuleSurrogateContract,
-)
-from dsbo.utils.io import Input, Output, ScopedFile, Workdir
+from dsbo.utils.io import Input, ScopedFile, Workdir
 from dsbo.workflow import Workflow
 from dsbo.workflow.runner import candidate_subdirs
-
-
-class Strategy(SurrogateStrategy):
-    def is_in_trust_region(self, candidate):
-        return False
-
-    def generate_candidates(self, candidate, space, finetune=False):
-        return [candidate]
-
-
-class MockModuleSurrogate(ModuleSurrogate):
-    @dynamic_submodule
-    def train(self, design, **kwargs):
-        return {}
-
-    def __call__(self, design, **kwargs):
-        return {}
-
-    def state_dict(self):
-        return {}
-
-    def from_state_dict(self, state):
-        return None
+from tests.surrogates.conftest import MockModuleSurrogate
 
 
 class TwoPhaseSurrogate(MockModuleSurrogate):
@@ -54,24 +26,6 @@ class TwoPhaseSurrogate(MockModuleSurrogate):
         return {}
 
 
-class Simulation(Module):
-    def __init__(self):
-        super().__init__()
-        self.data = Output(Workdir.register_file("simulation", "simulation.h5"))
-        self.conditional = Output(Workdir.register_file("simulation", "cond.h5"))
-
-    @property
-    def surrogate_contract(self):
-        return ModuleSurrogateContract(
-            (2,),
-            2,
-            (1,),
-            None,
-            self.data,
-            self.conditional,
-        )
-
-
 class Reconstruction(Module):
     def __init__(self, simulation):
         super().__init__()
@@ -81,8 +35,8 @@ class Reconstruction(Module):
         return {}
 
 
-def test_scoped_file_registers_as_input_for_reader_and_output_for_writer():
-    surrogate = MockModuleSurrogate(Strategy())
+def test_scoped_file_registers_as_input_for_reader_and_output_for_writer(make_surrogate):
+    surrogate = make_surrogate()
     file = ScopedFile(
         Workdir.register_file("simulation", "simulation.h5"),
         read_by=surrogate.train,
@@ -94,7 +48,7 @@ def test_scoped_file_registers_as_input_for_reader_and_output_for_writer():
 
 
 def test_scoped_file_accepts_multiple_reader_and_writer_operations():
-    surrogate = TwoPhaseSurrogate(Strategy())
+    surrogate = TwoPhaseSurrogate()
     file = ScopedFile(
         Workdir.register_file("simulation", "simulation.h5"),
         read_by=(surrogate.train, surrogate.pretrain, surrogate.finetune),
@@ -107,8 +61,8 @@ def test_scoped_file_accepts_multiple_reader_and_writer_operations():
     assert file.role_for("__call__") == "write"
 
 
-def test_scoped_file_rejects_operation_declared_as_reader_and_writer():
-    surrogate = MockModuleSurrogate(Strategy())
+def test_scoped_file_rejects_operation_declared_as_reader_and_writer(make_surrogate):
+    surrogate = make_surrogate()
 
     with pytest.raises(ValueError, match="cannot be both read and written"):
         ScopedFile(
@@ -118,9 +72,11 @@ def test_scoped_file_rejects_operation_declared_as_reader_and_writer():
         )
 
 
-def test_module_surrogate_registers_contract_files_for_training_and_evaluation():
-    surrogate = MockModuleSurrogate(Strategy())
-    module = Simulation().patch(surrogate)
+def test_module_surrogate_registers_contract_files_for_training_and_evaluation(
+    make_simulation, make_surrogate
+):
+    surrogate = make_surrogate()
+    make_simulation().patch(surrogate)
 
     assert surrogate.registered_inputs == []
     assert {"simulation.h5", "cond.h5"} <= {
@@ -131,17 +87,15 @@ def test_module_surrogate_registers_contract_files_for_training_and_evaluation()
         "simulation.h5",
         "cond.h5",
     ]
-    assert f"{surrogate._artifact_name}_{module.name}.pt" in {
-        path.filename for path in surrogate.train.registered_outputs
-    }
+    assert surrogate.model_file_path.path in surrogate.train.registered_outputs
 
     assert isinstance(surrogate.data_file, ScopedFile)
     assert isinstance(surrogate.conditional_file, ScopedFile)
 
 
-def test_module_surrogate_registers_all_lifecycle_tasks_as_readers():
-    surrogate = TwoPhaseSurrogate(Strategy())
-    Simulation().patch(surrogate)
+def test_module_surrogate_registers_all_lifecycle_tasks_as_readers(make_simulation):
+    surrogate = TwoPhaseSurrogate()
+    make_simulation().patch(surrogate)
 
     for operation in (surrogate.train, surrogate.pretrain, surrogate.finetune):
         assert [path.filename for path in operation.registered_inputs] == [
@@ -158,9 +112,8 @@ def test_module_surrogate_registers_all_lifecycle_tasks_as_readers():
     }
 
 
-def test_downstream_module_resolves_surrogate_prediction_file():
-    surrogate = MockModuleSurrogate(Strategy())
-    simulation = Simulation().patch(surrogate)
+def test_downstream_module_resolves_surrogate_prediction_file(make_simulation, make_surrogate):
+    simulation = make_simulation().patch(make_surrogate())
     reconstruction = Reconstruction(simulation)
     workflow = Workflow(simulation >> reconstruction)
 

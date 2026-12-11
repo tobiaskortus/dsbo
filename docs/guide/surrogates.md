@@ -193,6 +193,10 @@ sim = MySimulation().patch(DiffusersModuleSurrogate(MyStrategy()))
 wf = Workflow(sim >> reco)
 ```
 
+!!! warning "Distinct aliases for separate module instances"
+
+    Separate instances of the same module class require distinct aliases when they use the same surrogate class in one workflow. Each alias must be assigned with `set_alias()` before `patch()` is called. Checkpoint names are lowercase, so aliases that differ only by case produce the same name. Duplicate checkpoint names cause workflow construction to raise `ValueError`. Replicas sharing one surrogate do not require separate aliases.
+
 At evaluation time the surrogate writes its prediction to the contract's data file; downstream modules read it exactly as if the real module had produced it. The shipped module surrogate writes only primal predictions and provides no backward pass, so gradients do not flow through the surrogate itself.
 
 During a training session, the real module and its upstream modules run on the strategy's training candidates — the module's output and conditioning files then hold the data the surrogate is trained on.
